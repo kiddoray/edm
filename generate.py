@@ -22,10 +22,30 @@ from torch_utils import distributed as dist
 #----------------------------------------------------------------------------
 # Proposed EDM sampler (Algorithm 2).
 
+def select_heun_correction_steps(num_steps, heun_corrections=None, heun_schedule='all'):
+    max_corrections = num_steps - 1
+    if heun_corrections is None:
+        heun_corrections = max_corrections
+    heun_corrections = min(heun_corrections, max_corrections)
+    if heun_corrections <= 0:
+        return set()
+    if heun_schedule == 'all':
+        return set(range(heun_corrections))
+    if heun_schedule == 'early':
+        return set(range(heun_corrections))
+    if heun_schedule == 'late':
+        return set(range(max_corrections - heun_corrections, max_corrections))
+    if heun_schedule == 'even':
+        if heun_corrections == 1:
+            return {max_corrections // 2}
+        return {round(i * (max_corrections - 1) / (heun_corrections - 1)) for i in range(heun_corrections)}
+    raise click.ClickException(f'Unknown Heun correction schedule "{heun_schedule}"')
+
 def edm_sampler(
     net, latents, class_labels=None, randn_like=torch.randn_like,
     num_steps=18, sigma_min=0.002, sigma_max=80, rho=7,
     S_churn=0, S_min=0, S_max=float('inf'), S_noise=1,
+    heun_corrections=None, heun_schedule='all',
 ):
     # Adjust noise levels based on what's supported by the network.
     sigma_min = max(sigma_min, net.sigma_min)
@@ -35,6 +55,7 @@ def edm_sampler(
     step_indices = torch.arange(num_steps, dtype=torch.float64, device=latents.device)
     t_steps = (sigma_max ** (1 / rho) + step_indices / (num_steps - 1) * (sigma_min ** (1 / rho) - sigma_max ** (1 / rho))) ** rho
     t_steps = torch.cat([net.round_sigma(t_steps), torch.zeros_like(t_steps[:1])]) # t_N = 0
+    correction_steps = select_heun_correction_steps(num_steps, heun_corrections, heun_schedule)
 
     # Main sampling loop.
     x_next = latents.to(torch.float64) * t_steps[0]
@@ -52,7 +73,7 @@ def edm_sampler(
         x_next = x_hat + (t_next - t_hat) * d_cur
 
         # Apply 2nd order correction.
-        if i < num_steps - 1:
+        if i in correction_steps:
             denoised = net(x_next, t_next, class_labels).to(torch.float64)
             d_prime = (x_next - denoised) / t_next
             x_next = x_hat + (t_next - t_hat) * (0.5 * d_cur + 0.5 * d_prime)
@@ -69,6 +90,7 @@ def ablation_sampler(
     solver='heun', discretization='edm', schedule='linear', scaling='none',
     epsilon_s=1e-3, C_1=0.001, C_2=0.008, M=1000, alpha=1,
     S_churn=0, S_min=0, S_max=float('inf'), S_noise=1,
+    heun_corrections=None, heun_schedule='all',
 ):
     assert solver in ['euler', 'heun']
     assert discretization in ['vp', 've', 'iddpm', 'edm']
@@ -145,6 +167,7 @@ def ablation_sampler(
     # Compute final time steps based on the corresponding noise levels.
     t_steps = sigma_inv(net.round_sigma(sigma_steps))
     t_steps = torch.cat([t_steps, torch.zeros_like(t_steps[:1])]) # t_N = 0
+    correction_steps = select_heun_correction_steps(num_steps, heun_corrections, heun_schedule)
 
     # Main sampling loop.
     t_next = t_steps[0]
@@ -165,7 +188,7 @@ def ablation_sampler(
         t_prime = t_hat + alpha * h
 
         # Apply 2nd order correction.
-        if solver == 'euler' or i == num_steps - 1:
+        if solver == 'euler' or i not in correction_steps:
             x_next = x_hat + h * d_cur
         else:
             assert solver == 'heun'
@@ -229,6 +252,8 @@ def parse_int_list(s):
 @click.option('--S_min', 'S_min',          help='Stoch. min noise level', metavar='FLOAT',                          type=click.FloatRange(min=0), default=0, show_default=True)
 @click.option('--S_max', 'S_max',          help='Stoch. max noise level', metavar='FLOAT',                          type=click.FloatRange(min=0), default='inf', show_default=True)
 @click.option('--S_noise', 'S_noise',      help='Stoch. noise inflation', metavar='FLOAT',                          type=float, default=1, show_default=True)
+@click.option('--heun_corrections',        help='Number of 2nd-order correction calls to spend', metavar='INT',      type=click.IntRange(min=0))
+@click.option('--heun_schedule',           help='Where to spend partial corrections', metavar='all|early|late|even', type=click.Choice(['all', 'early', 'late', 'even']), default='all', show_default=True)
 
 @click.option('--solver',                  help='Ablate ODE solver', metavar='euler|heun',                          type=click.Choice(['euler', 'heun']))
 @click.option('--disc', 'discretization',  help='Ablate time step discretization {t_i}', metavar='vp|ve|iddpm|edm', type=click.Choice(['vp', 've', 'iddpm', 'edm']))
@@ -294,15 +319,18 @@ def main(network_pkl, outdir, subdirs, seeds, class_idx, max_batch_size, device=
         images = sampler_fn(net, latents, class_labels, randn_like=rnd.randn_like, **sampler_kwargs)
 
         # Save images.
-        images_np = (images * 127.5 + 128).clip(0, 255).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
-        for seed, image_np in zip(batch_seeds, images_np):
+        images_u8 = (images * 127.5 + 128).clip(0, 255).to(torch.uint8).permute(0, 2, 3, 1).cpu()
+        for seed, image_u8 in zip(batch_seeds, images_u8):
             image_dir = os.path.join(outdir, f'{seed-seed%1000:06d}') if subdirs else outdir
             os.makedirs(image_dir, exist_ok=True)
             image_path = os.path.join(image_dir, f'{seed:06d}.png')
-            if image_np.shape[2] == 1:
-                PIL.Image.fromarray(image_np[:, :, 0], 'L').save(image_path)
+            height, width, channels = image_u8.shape
+            if channels == 1:
+                data = bytes(image_u8[:, :, 0].contiguous().view(-1).tolist())
+                PIL.Image.frombytes('L', (width, height), data).save(image_path)
             else:
-                PIL.Image.fromarray(image_np, 'RGB').save(image_path)
+                data = bytes(image_u8.contiguous().view(-1).tolist())
+                PIL.Image.frombytes('RGB', (width, height), data).save(image_path)
 
     # Done.
     torch.distributed.barrier()

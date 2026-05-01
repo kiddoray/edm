@@ -20,9 +20,16 @@ from training import dataset
 
 #----------------------------------------------------------------------------
 
+def collate_images(batch):
+    images, labels = zip(*batch)
+    images = torch.stack([torch.tensor(image.tolist(), dtype=torch.uint8) for image in images])
+    return images, labels
+
+#----------------------------------------------------------------------------
+
 def calculate_inception_stats(
     image_path, num_expected=None, seed=0, max_batch_size=64,
-    num_workers=3, prefetch_factor=2, device=torch.device('cuda'),
+    num_workers=0, prefetch_factor=2, device=torch.device('cuda'),
 ):
     # Rank 0 goes first.
     if dist.get_rank() != 0:
@@ -53,7 +60,10 @@ def calculate_inception_stats(
     num_batches = ((len(dataset_obj) - 1) // (max_batch_size * dist.get_world_size()) + 1) * dist.get_world_size()
     all_batches = torch.arange(len(dataset_obj)).tensor_split(num_batches)
     rank_batches = all_batches[dist.get_rank() :: dist.get_world_size()]
-    data_loader = torch.utils.data.DataLoader(dataset_obj, batch_sampler=rank_batches, num_workers=num_workers, prefetch_factor=prefetch_factor)
+    loader_kwargs = dict(batch_sampler=rank_batches, num_workers=num_workers, collate_fn=collate_images)
+    if num_workers:
+        loader_kwargs["prefetch_factor"] = prefetch_factor
+    data_loader = torch.utils.data.DataLoader(dataset_obj, **loader_kwargs)
 
     # Accumulate statistics.
     dist.print0(f'Calculating statistics for {len(dataset_obj)} images...')
@@ -75,7 +85,7 @@ def calculate_inception_stats(
     mu /= len(dataset_obj)
     sigma -= mu.ger(mu) * len(dataset_obj)
     sigma /= len(dataset_obj) - 1
-    return mu.cpu().numpy(), sigma.cpu().numpy()
+    return np.array(mu.cpu().tolist(), dtype=np.float64), np.array(sigma.cpu().tolist(), dtype=np.float64)
 
 #----------------------------------------------------------------------------
 
